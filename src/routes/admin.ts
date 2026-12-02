@@ -11,6 +11,7 @@ import { listIpBlocks, unblockIp } from '../middleware/accountGuard';
 import { RELEASES_DIR } from '../lib/releases';
 import { scanShop, fixShop } from '../lib/saleItemDedupe';
 import { scanLostLines, restoreLostLines, previewOrApplyFix } from '../lib/lostSaleLines';
+import { listRecycleBin, planRestore, applyRestore } from '../lib/recycleBin';
 import { logAction } from './admins';
 import '../types';
 
@@ -3623,6 +3624,35 @@ router.delete('/instances/:id/deletion-log', requireAdmin, async (req: Request, 
   });
 
   res.json({ success: true, message: 'Deletion log cleared — all data categories will be included on next pull.' });
+});
+
+// ─── Recycle bin: records a shop deleted, and restoring them ─────────────────
+// GET  /admin/instances/:id/recycle-bin?type=customer          → newest deletes first (read-only)
+// POST /admin/instances/:id/recycle-bin/preview { entity_type, id } → what a restore would bring back (read-only)
+// POST /admin/instances/:id/recycle-bin/restore { entity_type, id } → appends the create events (see lib/recycleBin)
+const binId = (v: unknown) => { const s = String(v ?? ''); return /^[\w.-]{1,64}$/.test(s) ? s : null; };
+router.get('/instances/:id/recycle-bin', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const items = await listRecycleBin(req.params.id, { type: req.query.type ? String(req.query.type) : undefined, limit: Number(req.query.limit) || 300 });
+    res.json({ success: true, data: items });
+  } catch (e: any) { res.status(500).json({ success: false, error: e?.message || 'Could not read the recycle bin' }); }
+});
+router.post('/instances/:id/recycle-bin/preview', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const id = binId(req.body?.id);
+    if (!id || !req.body?.entity_type) return res.status(400).json({ success: false, error: 'Pass entity_type and id' });
+    const plan = await planRestore(req.params.id, String(req.body.entity_type), id);
+    res.json({ success: true, data: { ...plan, events: plan.events.map(({ payload, ...rest }) => rest) } });
+  } catch (e: any) { res.status(400).json({ success: false, error: e?.message || 'Preview failed' }); }
+});
+router.post('/instances/:id/recycle-bin/restore', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const id = binId(req.body?.id);
+    if (!id || !req.body?.entity_type) return res.status(400).json({ success: false, error: 'Pass entity_type and id' });
+    const out = await applyRestore(req.params.id, String(req.body.entity_type), id);
+    await logAction(req, 'restore_deleted', String(req.body.entity_type), `${req.params.id}:${id}`, { restored: out.restored });
+    res.json({ success: true, data: out });
+  } catch (e: any) { res.status(400).json({ success: false, error: e?.message || 'Restore failed' }); }
 });
 
 // Multi-device is handled via shared cloud credentials — no separate shop accounts needed.
