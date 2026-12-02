@@ -6,6 +6,8 @@ import { rejectBlockedIp, allowAccountCreation, noteAccountCreated } from '../mi
 import { requireInstance } from '../middleware/instanceAuth';
 import { signMobileToken } from '../middleware/auth';
 import '../types';
+import crypto from 'crypto';
+import bcrypt from 'bcryptjs';
 
 const router = Router();
 
@@ -159,6 +161,64 @@ router.post('/register', rejectBlockedIp, async (req: Request, res: Response) =>
 /**
  * GET /api/instances/status   [instanceAuth]
  */
+// ─── Staff sign-in for the web POS ────────────────────────────────────────────
+// The desktop syncs its staff accounts (pos_user rows, password encrypted with the desktop's key).
+// The web POS asks "who is working?" — the password is checked HERE, so stored passwords never need
+// to be handled by the browser.
+const STAFF_ENC_KEY = crypto.createHash('sha256').update('OsaTechPOS_UserKey_2024!@#Munib').digest(); // same as the desktop app
+function decryptStaffPassword(enc: string): string {
+  try {
+    const [ivH, dataH] = String(enc || '').split(':');
+    const d = crypto.createDecipheriv('aes-256-cbc', STAFF_ENC_KEY, Buffer.from(ivH, 'hex'));
+    return Buffer.concat([d.update(Buffer.from(dataH, 'hex')), d.final()]).toString('utf8');
+  } catch { return ''; }
+}
+async function loadStaff(instanceId: string): Promise<any[]> {
+  const evs = await prisma.syncEvent.findMany({
+    where: { instance_id: instanceId, entity_type: 'pos_user' }, orderBy: { id: 'asc' },
+    select: { operation: true, payload: true },
+  });
+  const byId = new Map<string, any>();
+  for (const e of evs) {
+    let p: any; try { p = JSON.parse(e.payload); } catch { continue; }
+    if (!p || p.id == null) continue;
+    const k = String(p.id);
+    if (e.operation === 'delete') byId.delete(k); else byId.set(k, { ...(byId.get(k) || {}), ...p });
+  }
+  return [...byId.values()].filter(u => Number(u.is_active ?? 1) === 1 && u.username);
+}
+
+/** GET /api/instances/staff — who can sign in on the web POS (names and roles only). */
+router.get('/staff', requireInstance, async (req: Request, res: Response) => {
+  try {
+    const inst = req.instance!;
+    const users = (await loadStaff(inst.instance_id)).map(u => ({ id: u.id, full_name: u.full_name || u.username, username: u.username, role: u.role || 'staff' }));
+    res.json({ success: true, owner: { name: (inst as any).owner_name || inst.store_name || 'Owner' }, users });
+  } catch (e: any) { res.status(500).json({ success: false, error: e.message }); }
+});
+
+/** POST /api/instances/staff-login { username | owner: true, password } */
+router.post('/staff-login', requireInstance, async (req: Request, res: Response) => {
+  // Wrong password answers 200 { success: false } — never 401, which clients read as "the shop's key is invalid".
+  try {
+    const inst = req.instance!;
+    const { username, password, owner } = req.body as { username?: string; password?: string; owner?: boolean };
+    const pw = String(password || '').trim();
+    if (!pw) { res.json({ success: false, error: 'Enter the password' }); return; }
+    if (owner) {
+      const hash = (inst as any).password_hash;
+      if (!hash) { res.status(400).json({ success: false, error: 'This shop has no account password yet — ask OsaTech to set one.' }); return; }
+      if (!(await bcrypt.compare(pw, hash))) { res.json({ success: false, error: 'Incorrect password' }); return; }
+      res.json({ success: true, user: { id: 0, full_name: (inst as any).owner_name || 'Owner', username: (inst as any).owner_mobile || 'owner', role: 'owner' } });
+      return;
+    }
+    const u = (await loadStaff(inst.instance_id)).find(x => String(x.username).toLowerCase() === String(username || '').trim().toLowerCase());
+    if (!u) { res.json({ success: false, error: 'No such staff account' }); return; }
+    if (decryptStaffPassword(u.password_enc) !== pw) { res.json({ success: false, error: 'Incorrect password' }); return; }
+    res.json({ success: true, user: { id: u.id, full_name: u.full_name || u.username, username: u.username, role: u.role || 'staff' } });
+  } catch (e: any) { res.status(500).json({ success: false, error: e.message }); }
+});
+
 router.get('/status', requireInstance, (req: Request, res: Response) => {
   const inst = req.instance!;
   res.json({
@@ -464,6 +524,8 @@ router.get('/export', requireInstance, async (req: Request, res: Response) => {
     customer_product_prices:   structured.customer_product_price || [],
     // ── History ─────────────────────────────────────────────────────────────
     entity_history:         structured.entity_history || [],
+    // Who did what (desktop + web POS) — the web POS Activity page; a desktop sign-in also restores it.
+    activity_log:           structured.activity_log || [],
     // ── Meta ────────────────────────────────────────────────────────────────
     raw_events_count:       rawEventCount,
   });
